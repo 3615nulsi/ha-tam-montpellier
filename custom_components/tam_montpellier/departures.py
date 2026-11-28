@@ -156,6 +156,20 @@ def parse_trip_updates(
     return snapshot
 
 
+def _regular_trips_canceled(
+    static: StaticData, realtime: RealtimeSnapshot, route_id: str
+) -> bool:
+    """Return whether trips of the line's timetable are canceled.
+
+    Canceled added runs do not count: they are not part of the timetable.
+    """
+    for trip_id in realtime.canceled:
+        trip = static.trips.get(trip_id)
+        if trip is not None and trip.route_id == route_id:
+            return True
+    return False
+
+
 def compute_departures(
     static: StaticData,
     realtime: RealtimeSnapshot,
@@ -170,9 +184,12 @@ def compute_departures(
     All the platforms of the stop are considered, the trams of the line
     direction departing from any of them: works may move them to another one.
 
-    Runs flagged ADDED are skipped unless ``include_added`` is set: during
-    disruptions the operator publishes replacement runs that the official
-    app does not show, next to the regular trips it keeps announcing.
+    Runs flagged ADDED are skipped unless ``include_added`` is set, or some
+    regular trips of the line are canceled. During some disruptions the
+    operator publishes replacement runs next to the regular trips it keeps
+    announcing, and the official app does not show them. When it cancels
+    regular trips instead, as when a line is cut in two, the added runs are
+    the trams that run, and the official app shows them.
 
     ``vehicles`` maps trip ids to the fleet number of the tram running them.
     A trip without one is given the tram of the trip run before it in its
@@ -188,8 +205,9 @@ def compute_departures(
     # have not started yet, None for running trips.
     realtime_trips: dict[str, tuple[str, int, int | None] | None] = {}
 
+    show_added = include_added or _regular_trips_canceled(static, realtime, route_id)
     for trip in realtime.trips:
-        if trip.added and not include_added:
+        if trip.added and not show_added:
             continue
         static_trip = static.trips.get(trip.trip_id)
         trip_direction = trip.direction_id

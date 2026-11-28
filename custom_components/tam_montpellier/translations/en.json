@@ -511,10 +511,10 @@
     "step": {
       "init": {
         "title": "Bus lines and added runs",
-        "description": "Extra lines to offer next to the tram lines. Pick the bus lines you want to follow, then use \"Add stop\" to choose the stops.\n\nA line with a followed stop cannot be removed.\n\nDuring disruptions, TaM publishes replacement runs next to the regular trips. Like the official M'Ticket app, they are hidden unless you show them here.",
+        "description": "Extra lines offered with the tram lines. Choose the bus lines to follow, then use \"Add stop\" to pick the stops.\n\nA line with a followed stop cannot be removed.\n\nDuring disruptions, TaM publishes runs added to the timetable. When regular trips of a line are canceled, those runs are the trams that actually run: they are then shown, as in the official M'Ticket app. Otherwise they are hidden, unless you always show them here.",
         "data": {
           "extra_routes": "Bus lines",
-          "include_added_trips": "Show the runs added by TaM (replacement services)"
+          "include_added_trips": "Always show the runs added by TaM"
         }
       }
     },
