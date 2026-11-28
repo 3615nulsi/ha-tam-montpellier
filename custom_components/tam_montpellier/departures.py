@@ -72,6 +72,8 @@ class Departure:
     delay: int | None
     """Delay in seconds, when known."""
     trip_id: str
+    cut_short: bool = False
+    """The trip ends before its usual terminus, at the stop given as headsign."""
     vehicle_id: str | None = None
     """Fleet number of the tram, when known."""
     vehicle_confirmed: bool = False
@@ -199,6 +201,17 @@ def compute_departures(
         realtime_trips[trip.trip_id] = _terminus_update(static, trip, platforms, now_ts)
         # A trip arrives at its last stop, it does not depart from it.
         end = static.trip_ends.get(trip.trip_id)
+        # During works or a demonstration, the operator keeps the trips of the
+        # timetable but skips their end: the tram turns back at the last stop
+        # it serves, which its destination sign then shows.
+        cut_short = (
+            end is not None
+            and end in trip.skipped
+            and trip.last_stop_id is not None
+            and trip.last_stop_id != end
+        )
+        if cut_short:
+            end = trip.last_stop_id
         if end is None and len(trip.times) > 1:
             end = trip.last_stop_id
         for platform in platforms:
@@ -207,7 +220,9 @@ def compute_departures(
             timestamp, announced_delay = trip.times[platform]
             if timestamp < now_ts:
                 continue
-            if static_trip is not None and static_trip.headsign:
+            if cut_short and trip.last_stop_id:
+                headsign = static.stop_names.get(trip.last_stop_id, default_headsign)
+            elif static_trip is not None and static_trip.headsign:
                 headsign = static_trip.headsign
             elif trip.last_stop_id and trip.last_stop_id not in platforms:
                 headsign = static.stop_names.get(trip.last_stop_id, default_headsign)
@@ -221,6 +236,7 @@ def compute_departures(
                     source=DepartureSource.REALTIME,
                     delay=announced_delay,
                     trip_id=trip.trip_id,
+                    cut_short=cut_short,
                 )
             )
 

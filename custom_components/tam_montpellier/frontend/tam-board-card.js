@@ -13,6 +13,7 @@ const DOMAIN = "tam_montpellier";
 const TEXTS = {
   fr: {
     noSensor: "Capteur introuvable",
+    cutShort: "Terminus partiel",
     clockwise: "Sens horaire",
     anticlockwise: "Sens antihoraire",
     towards: "Direction",
@@ -41,6 +42,7 @@ const TEXTS = {
   },
   en: {
     noSensor: "Sensor not found",
+    cutShort: "Short run",
     clockwise: "Clockwise",
     anticlockwise: "Anticlockwise",
     towards: "Towards",
@@ -112,6 +114,8 @@ ha-card { overflow: hidden; }
 .chip b small { font-size: 11px; font-weight: 700; margin-left: 2px; }
 .chip span { display: block; font-size: 11.5px; color: var(--secondary-text-color); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chip.sched { border-left-style: dashed; }
+.cut { color: var(--warning-color, #db8000); font-weight: 700; }
+.meta .cut { margin-right: 8px; }
 /* Tram length: grey, in italics when expected rather than confirmed. */
 .size { color: var(--secondary-text-color); }
 .size.planned { font-style: italic; }
@@ -430,13 +434,13 @@ function render(entity, states, hass, variables, alertEntity, fleetEntity) {
       : `<div class="count"><b>${minutes}</b><span>${t.min}</span></div>`;
     next = `<div class="next">${count}<div class="info">
         <div class="dest">${esc(first.destination)}</div>
-        <div class="meta">${sources[first.source] || ''}${delay(first)}${size(first, false)}${fleet}</div>
+        <div class="meta">${first.cut_short ? `<span class="cut">${t.cutShort}</span>` : ''}${sources[first.source] || ''}${delay(first)}${size(first, false)}${fleet}</div>
       </div></div>`;
   }
 
   const chips = deps.slice(1, 5).map((d) => `<div class="chip${d.source === 'scheduled' ? ' sched' : ''}">
       <b>${d.minutes < 1 ? t.soon : `${d.minutes}<small>${t.min}</small>`}</b>
-      <span>${esc(d.destination)}</span>${size(d, true)}</div>`).join('');
+      <span${d.cut_short ? ` class="cut" title="${t.cutShort}"` : ''}>${d.cut_short ? '⚠\u2009' : ''}${esc(d.destination)}</span>${size(d, true)}</div>`).join('');
 
   const alertState = alertEntity ? states[alertEntity] : undefined;
   const alertCount = alertState ? Number(alertState.attributes.alert_count || 0) : 0;
