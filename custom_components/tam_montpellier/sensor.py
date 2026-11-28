@@ -406,6 +406,7 @@ def departure_attributes(departure: Departure, now: datetime) -> dict[str, Any]:
         "destination": departure.headsign,
         "source": departure.source.value,
         "delay": _delay_minutes(departure),
+        "cut_short": departure.cut_short,
         **_vehicle_attributes(departure),
     }
 

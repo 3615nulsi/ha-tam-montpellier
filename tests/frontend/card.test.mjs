@@ -163,3 +163,20 @@ test("the editor keeps one stop as device, several as devices", () => {
     { type: "custom:tam-board-card", devices: ["d1", "d2"] },
   );
 });
+
+test("a trip cut short shows where it ends, and says so", () => {
+  const state = minutesState({
+    stop_name: "Corum",
+    direction: "Sabines",
+    departures: [
+      { minutes: 3, destination: "Beaux-Arts", source: "realtime", cut_short: true },
+      { minutes: 9, destination: "Sabines", source: "realtime", cut_short: false },
+      { minutes: 15, destination: "Beaux-Arts", source: "realtime", cut_short: true },
+    ],
+  });
+  const hass = hassWith({ [state.entity_id]: state }, {});
+  const html = card.render(state, hass.states, hass, {}, undefined, undefined);
+  assert.match(html, /<div class="dest">Beaux-Arts<\/div>/);
+  assert.match(html, /<span class="cut">Terminus partiel<\/span>/);
+  assert.equal(html.match(/class="cut" title="Terminus partiel"/g).length, 1);
+});
