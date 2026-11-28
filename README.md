@@ -255,6 +255,8 @@ Capteurs de passage :
   - `scheduled` : horaire théorique seul ;
 - `departures` (capteur minutes uniquement) : les 6 prochains passages, avec le
   même arrondi ;
+- `cut_short` (dans chaque passage de `departures`) : la course s'arrête avant
+  son terminus habituel ; sa destination est alors le dernier arrêt desservi ;
 - `stop_name` et `direction` (capteur minutes uniquement) : l'arrêt et la
   direction, que la carte affiche même si vous renommez l'appareil.
 

@@ -1,0 +1,102 @@
+"""Print what the TaM real-time feeds say about one line, for debugging.
+
+    python scripts/inspect_line.py 2
+
+For each trip of the line: its stops in the feed, with their times and
+whether they are skipped, next to the stops of the timetable; then the
+alerts of the line.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import UTC, datetime
+from pathlib import Path
+import urllib.request
+
+from google.transit import gtfs_realtime_pb2
+from live_board import load_pure_modules
+
+const, gtfs_static, _departures, _fleet = load_pure_modules()
+_STU = gtfs_realtime_pb2.TripUpdate.StopTimeUpdate
+_TRIP = gtfs_realtime_pb2.TripDescriptor
+
+
+def _feed(url: str) -> gtfs_realtime_pb2.FeedMessage:
+    feed = gtfs_realtime_pb2.FeedMessage()
+    with urllib.request.urlopen(url, timeout=30) as response:
+        feed.ParseFromString(response.read())
+    return feed
+
+
+def _time(value: int) -> str:
+    return (
+        datetime.fromtimestamp(value, UTC).astimezone().strftime("%H:%M:%S")
+        if value
+        else "-"
+    )
+
+
+def _text(translated: gtfs_realtime_pb2.TranslatedString) -> str:
+    return " / ".join(translation.text for translation in translated.translation)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("line", help="short name of the line, e.g. 2")
+    parser.add_argument("--gtfs", type=Path, default=Path("/tmp/tam_gtfs.zip"))
+    args = parser.parse_args()
+    if not args.gtfs.exists():
+        urllib.request.urlretrieve(const.DEFAULT_GTFS_URL, args.gtfs)
+    static = gtfs_static.parse_static(args.gtfs)
+    route_ids = {
+        r.route_id for r in static.routes.values() if r.short_name == args.line
+    }
+    name = static.stop_names
+
+    feed = _feed(const.DEFAULT_TRIP_UPDATES_URL)
+    print(f"TripUpdate feed at {_time(feed.header.timestamp)}, routes {route_ids}")
+    for entity in feed.entity:
+        if not entity.HasField("trip_update"):
+            continue
+        update = entity.trip_update
+        trip = update.trip
+        if trip.route_id not in route_ids:
+            continue
+        known = static.trips.get(trip.trip_id)
+        print(
+            f"\n=== {trip.trip_id} dir={trip.direction_id}"
+            f" {_TRIP.ScheduleRelationship.Name(trip.schedule_relationship)}"
+            f" vehicle={update.vehicle.id or '-'}"
+            f" timetable_headsign={known.headsign if known else '(unknown trip)'}"
+            f" timetable_end={name.get(static.trip_ends.get(trip.trip_id, ''), '?')}"
+        )
+        for stu in update.stop_time_update:
+            event = stu.departure if stu.departure.time else stu.arrival
+            stop = name.get(stu.stop_id, "?")
+            print(
+                f"  {stu.stop_id:>6} {stop:<28}"
+                f" {_STU.ScheduleRelationship.Name(stu.schedule_relationship):<9}"
+                f" arr={_time(stu.arrival.time)} dep={_time(stu.departure.time)}"
+                f" delay={event.delay if event.HasField('delay') else '-'}"
+            )
+
+    alerts = _feed(const.DEFAULT_ALERTS_URL)
+    print("\n=== Alerts of the line")
+    for entity in alerts.entity:
+        alert = entity.alert
+        routes = {informed.route_id for informed in alert.informed_entity}
+        if routes & route_ids or not any(routes):
+            stops = [
+                name.get(informed.stop_id, informed.stop_id)
+                for informed in alert.informed_entity
+                if informed.stop_id
+            ]
+            print(
+                f"- {entity.id}: {_text(alert.header_text)}"
+                f" | {_text(alert.description_text)[:300]} | stops={stops}"
+            )
+
+
+if __name__ == "__main__":
+    main()

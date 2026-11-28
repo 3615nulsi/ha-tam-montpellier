@@ -490,3 +490,57 @@ def test_service_day_bounds(static: StaticData) -> None:
 def test_current_service_day(static: StaticData, now: datetime, day: date) -> None:
     """The service day runs until its last tram, past midnight."""
     assert current_service_day(static, KEY_B, now) == day
+
+
+def _cut_short_at_c() -> bytes:
+    """The 08:20 trip, cut short at Charlie: Delta is skipped."""
+    return build_trip_updates(
+        {
+            "trip_id": trip_id(2),
+            "stops": [
+                ("A", paris(8, 20), 0, False),
+                ("B", paris(8, 23), 0, False),
+                ("C", paris(8, 26), 0, False),
+                ("D", None, None, True),
+            ],
+        }
+    )
+
+
+def test_cut_short_trip_shows_last_stop(static: StaticData) -> None:
+    """A trip whose terminus is skipped shows the last stop it serves."""
+    departures = _departures(static, _cut_short_at_c(), paris(8, 21))
+    cut = next(dep for dep in departures if dep.trip_id == trip_id(2))
+    assert cut.headsign == "Charlie"
+    assert cut.cut_short
+    # The other trams keep going to Delta.
+    assert all(
+        dep.headsign == "Delta" and not dep.cut_short
+        for dep in departures
+        if dep.trip_id != trip_id(2)
+    )
+
+
+def test_cut_short_trip_does_not_leave_its_last_stop(static: StaticData) -> None:
+    """At the stop where it turns back, a cut short trip is not a departure."""
+    departures = _departures(static, _cut_short_at_c(), paris(8, 21), key=("C", "1", 0))
+    assert trip_id(2) not in {dep.trip_id for dep in departures}
+
+
+def test_trip_starting_late_keeps_its_terminus(static: StaticData) -> None:
+    """A trip that skips its first stops still goes to its usual terminus."""
+    payload = build_trip_updates(
+        {
+            "trip_id": trip_id(2),
+            "stops": [
+                ("A", None, None, True),
+                ("B", paris(8, 23), 0, False),
+                ("C", paris(8, 26), 0, False),
+                ("D", paris(8, 29), 0, False),
+            ],
+        }
+    )
+    departures = _departures(static, payload, paris(8, 21))
+    trip = next(dep for dep in departures if dep.trip_id == trip_id(2))
+    assert trip.headsign == "Delta"
+    assert not trip.cut_short
