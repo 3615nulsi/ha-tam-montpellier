@@ -10,9 +10,12 @@ jobs:
   inspect:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-      - run: pip install $(jq -r '.requirements[]' custom_components/tam_montpellier/manifest.json)
-      - run: TZ=Europe/Paris python scripts/inspect_line.py 2 --stop Beaux-Arts
+      - name: Conditional request on the GTFS archive
+        run: |
+          url=https://gtfsproxy.e-tam.fr/COMMON/GTFS.zip
+          modified=$(curl -sI "$url" | grep -i '^last-modified:' | cut -d' ' -f2- | tr -d '\r')
+          echo "Last-Modified: $modified"
+          echo "With If-Modified-Since:"
+          curl -s -o /dev/null -w "HTTP %{http_code}, %{size_download} bytes\n" -H "If-Modified-Since: $modified" "$url"
+          echo "Without:"
+          curl -s -o /dev/null -w "HTTP %{http_code}, %{size_download} bytes\n" "$url"
