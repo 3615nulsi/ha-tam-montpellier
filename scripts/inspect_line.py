@@ -41,10 +41,46 @@ def _text(translated: gtfs_realtime_pb2.TranslatedString) -> str:
     return " / ".join(translation.text for translation in translated.translation)
 
 
+def _print_board(static, route_ids: set[str], stop_name: str) -> None:
+    """Print the departures at a stop, without and with the added runs."""
+    with urllib.request.urlopen(const.DEFAULT_TRIP_UPDATES_URL, timeout=30) as resp:
+        payload = resp.read()
+    snapshot = _departures.parse_trip_updates(payload, set(static.routes))
+    added = {trip.trip_id for trip in snapshot.trips if trip.added}
+    now = datetime.now(static.timezone)
+    for route_id in route_ids:
+        for direction_id in (0, 1):
+            stops = static.line_stops.get((route_id, direction_id), [])
+            stop_id = next(
+                (stop for stop in stops if static.stop_names.get(stop) == stop_name),
+                None,
+            )
+            if stop_id is None:
+                continue
+            key = (stop_id, route_id, direction_id)
+            label = static.direction_label(route_id, direction_id)
+            for include_added in (False, True):
+                print(
+                    f"\n=== Board {stop_name} towards {label} at {now:%H:%M:%S},"
+                    f" added runs {'shown' if include_added else 'hidden'}"
+                )
+                for dep in _departures.compute_departures(
+                    static, snapshot, key, now, 10, include_added
+                ):
+                    minutes = int((dep.time - now).total_seconds() // 60)
+                    print(
+                        f"  {dep.time:%H:%M:%S} {minutes:>3} min {dep.headsign:<24}"
+                        f" {dep.source.value:<9}"
+                        f" {'ADDED' if dep.trip_id in added else 'regular':<7}"
+                        f" {'CUT SHORT' if dep.cut_short else ''} {dep.trip_id}"
+                    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("line", help="short name of the line, e.g. 2")
     parser.add_argument("--gtfs", type=Path, default=Path("/tmp/tam_gtfs.zip"))
+    parser.add_argument("--stop", help="also print the board of this stop name")
     args = parser.parse_args()
     if not args.gtfs.exists():
         urllib.request.urlretrieve(const.DEFAULT_GTFS_URL, args.gtfs)
@@ -80,6 +116,9 @@ def main() -> None:
                 f" arr={_time(stu.arrival.time)} dep={_time(stu.departure.time)}"
                 f" delay={event.delay if event.HasField('delay') else '-'}"
             )
+
+    if args.stop:
+        _print_board(static, route_ids, args.stop)
 
     alerts = _feed(const.DEFAULT_ALERTS_URL)
     print("\n=== Alerts of the line")
