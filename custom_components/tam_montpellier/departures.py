@@ -72,6 +72,8 @@ class Departure:
     delay: int | None
     """Delay in seconds, when known."""
     trip_id: str
+    cut_short: bool = False
+    """The trip ends before its usual terminus, at the stop given as headsign."""
     vehicle_id: str | None = None
     """Fleet number of the tram, when known."""
     vehicle_confirmed: bool = False
@@ -154,6 +156,20 @@ def parse_trip_updates(
     return snapshot
 
 
+def _regular_trips_canceled(
+    static: StaticData, realtime: RealtimeSnapshot, route_id: str
+) -> bool:
+    """Return whether trips of the line's timetable are canceled.
+
+    Canceled added runs do not count: they are not part of the timetable.
+    """
+    for trip_id in realtime.canceled:
+        trip = static.trips.get(trip_id)
+        if trip is not None and trip.route_id == route_id:
+            return True
+    return False
+
+
 def compute_departures(
     static: StaticData,
     realtime: RealtimeSnapshot,
@@ -168,9 +184,12 @@ def compute_departures(
     All the platforms of the stop are considered, the trams of the line
     direction departing from any of them: works may move them to another one.
 
-    Runs flagged ADDED are skipped unless ``include_added`` is set: during
-    disruptions the operator publishes replacement runs that the official
-    app does not show, next to the regular trips it keeps announcing.
+    Runs flagged ADDED are skipped unless ``include_added`` is set, or some
+    regular trips of the line are canceled. During some disruptions the
+    operator publishes replacement runs next to the regular trips it keeps
+    announcing, and the official app does not show them. When it cancels
+    regular trips instead, as when a line is cut in two, the added runs are
+    the trams that run, and the official app shows them.
 
     ``vehicles`` maps trip ids to the fleet number of the tram running them.
     A trip without one is given the tram of the trip run before it in its
@@ -186,8 +205,9 @@ def compute_departures(
     # have not started yet, None for running trips.
     realtime_trips: dict[str, tuple[str, int, int | None] | None] = {}
 
+    show_added = include_added or _regular_trips_canceled(static, realtime, route_id)
     for trip in realtime.trips:
-        if trip.added and not include_added:
+        if trip.added and not show_added:
             continue
         static_trip = static.trips.get(trip.trip_id)
         trip_direction = trip.direction_id
@@ -199,15 +219,28 @@ def compute_departures(
         realtime_trips[trip.trip_id] = _terminus_update(static, trip, platforms, now_ts)
         # A trip arrives at its last stop, it does not depart from it.
         end = static.trip_ends.get(trip.trip_id)
+        # During works or a demonstration, the operator keeps the trips of the
+        # timetable but skips their end: the tram turns back at the last stop
+        # it serves, which its destination sign then shows.
+        cut_short = (
+            end is not None
+            and end in trip.skipped
+            and trip.last_stop_id is not None
+            and trip.last_stop_id != end
+        )
+        if cut_short:
+            end = trip.last_stop_id
         if end is None and len(trip.times) > 1:
             end = trip.last_stop_id
         for platform in platforms:
             if platform not in trip.times or platform == end:
                 continue
-            timestamp, delay = trip.times[platform]
+            timestamp, announced_delay = trip.times[platform]
             if timestamp < now_ts:
                 continue
-            if static_trip is not None and static_trip.headsign:
+            if cut_short and trip.last_stop_id:
+                headsign = static.stop_names.get(trip.last_stop_id, default_headsign)
+            elif static_trip is not None and static_trip.headsign:
                 headsign = static_trip.headsign
             elif trip.last_stop_id and trip.last_stop_id not in platforms:
                 headsign = static.stop_names.get(trip.last_stop_id, default_headsign)
@@ -219,8 +252,9 @@ def compute_departures(
                     route_id=route_id,
                     headsign=headsign,
                     source=DepartureSource.REALTIME,
-                    delay=delay,
+                    delay=announced_delay,
                     trip_id=trip.trip_id,
+                    cut_short=cut_short,
                 )
             )
 
@@ -238,10 +272,14 @@ def compute_departures(
         for scheduled in passages:
             if scheduled.service_id not in services:
                 continue
-            when = day_start + timedelta(seconds=scheduled.departure)
+            # GTFS times are read on the wall clock of the service day. On the
+            # night of a daylight saving change, that time is turned into an
+            # instant before any comparison: two datetimes of the same zone
+            # compare and subtract by wall clock, ignoring the change.
+            when_ts = (day_start + timedelta(seconds=scheduled.departure)).timestamp()
             source = DepartureSource.SCHEDULED
             delay: int | None = None
-            if abs(when - now) <= REALTIME_MATCH_WINDOW:
+            if abs(when_ts - now_ts) <= REALTIME_MATCH_WINDOW.total_seconds():
                 if scheduled.trip_id in realtime.canceled:
                     continue
                 if scheduled.trip_id in realtime_trips:
@@ -251,13 +289,15 @@ def compute_departures(
                         continue
                     delay = _terminus_delay(static, scheduled.trip_id, terminus, day)
                     if delay is not None:
-                        when += timedelta(seconds=delay)
+                        when_ts += delay
                         source = DepartureSource.ESTIMATED
-            if when < now:
+            if when_ts < now_ts:
                 continue
             candidates.append(
                 Departure(
-                    time=when,
+                    # Back from the instant: a time skipped in spring is shown
+                    # in summer time, the repeated hour of autumn told apart.
+                    time=datetime.fromtimestamp(when_ts, static.timezone),
                     route_id=route_id,
                     headsign=scheduled.headsign or default_headsign,
                     source=source,
@@ -266,12 +306,16 @@ def compute_departures(
                 )
             )
 
-    candidates.sort(key=lambda dep: (dep.time, _SOURCE_RANK[dep.source]))
+    candidates.sort(key=lambda dep: (dep.time.timestamp(), _SOURCE_RANK[dep.source]))
     departures: list[Departure] = []
     if vehicles:
         candidates = [_with_vehicle(static, dep, vehicles) for dep in candidates]
     for candidate in candidates:
-        if departures and candidate.time - departures[-1].time < DUPLICATE_WINDOW:
+        if (
+            departures
+            and candidate.time.timestamp() - departures[-1].time.timestamp()
+            < DUPLICATE_WINDOW.total_seconds()
+        ):
             if _SOURCE_RANK[candidate.source] < _SOURCE_RANK[departures[-1].source]:
                 departures[-1] = candidate
             continue
@@ -285,9 +329,9 @@ def _with_vehicle(
     """Name the tram of a departure, confirmed or expected from its block."""
     if (vehicle_id := vehicles.get(departure.trip_id)) is not None:
         return replace(departure, vehicle_id=vehicle_id, vehicle_confirmed=True)
-    trip_id = departure.trip_id
+    trip_id: str | None = departure.trip_id
     for _ in range(MAX_BLOCK_LOOKBACK):
-        if (trip_id := static.previous_trips.get(trip_id)) is None:
+        if (trip_id := static.previous_trips.get(trip_id or "")) is None:
             break
         if (vehicle_id := vehicles.get(trip_id)) is not None:
             return replace(departure, vehicle_id=vehicle_id)
@@ -330,3 +374,40 @@ def _terminus_delay(
     if delay is None or abs(delay) > MAX_TERMINUS_DELAY.total_seconds():
         return None
     return delay
+
+
+def service_day_bounds(
+    static: StaticData, key: StopKey, day: date
+) -> tuple[datetime, datetime] | None:
+    """Return the first and last scheduled departures of a service day at a stop.
+
+    A departure after midnight belongs to the service day of the evening
+    before, as written in the GTFS (24:30). None when nothing runs that day.
+    """
+    stop_id, route_id, direction_id = key
+    services = static.services_on(day)
+    if not services:
+        return None
+    day_start = static.service_day_start(day)
+    times = [
+        (day_start + timedelta(seconds=scheduled.departure)).timestamp()
+        for platform in static.stop_platforms(stop_id)
+        for scheduled in static.scheduled.get((platform, route_id, direction_id), ())
+        if scheduled.service_id in services
+    ]
+    if not times:
+        return None
+    return (
+        datetime.fromtimestamp(min(times), static.timezone),
+        datetime.fromtimestamp(max(times), static.timezone),
+    )
+
+
+def current_service_day(static: StaticData, key: StopKey, now: datetime) -> date:
+    """Return the service day running at a stop: the day before until its last tram."""
+    today = now.astimezone(static.timezone).date()
+    yesterday = today - timedelta(days=1)
+    bounds = service_day_bounds(static, key, yesterday)
+    if bounds is not None and bounds[1].timestamp() >= now.timestamp():
+        return yesterday
+    return today

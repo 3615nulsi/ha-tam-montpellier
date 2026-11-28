@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import Counter
-from datetime import datetime, timedelta
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -13,10 +14,13 @@ from custom_components.tam_montpellier.departures import (
     DepartureSource,
     RealtimeSnapshot,
     compute_departures,
+    current_service_day,
     parse_trip_updates,
+    service_day_bounds,
 )
 from custom_components.tam_montpellier.gtfs_static import (
     Route,
+    ScheduledStop,
     StaticData,
     _direction_label,
     parse_static,
@@ -24,6 +28,7 @@ from custom_components.tam_montpellier.gtfs_static import (
 from custom_components.tam_montpellier.sensor import (
     minutes_until,
     next_minute_change,
+    rounded_time,
 )
 
 from .conftest import PARIS, build_trip_updates, paris, trip_id
@@ -366,3 +371,233 @@ def test_next_minute_change_across_dst(departure_time, now) -> None:
     assert change - now <= timedelta(minutes=1, seconds=1)
     # At the change, the displayed count has just dropped by one.
     assert minutes_until(departure, change) == minutes_until(departure, now) - 1
+
+
+def _night_static(static: StaticData, service_day: date, *passages: int) -> StaticData:
+    """Return the static data with only night passages at B, on one service day.
+
+    ``passages`` are the scheduled departures from B, in seconds after the
+    service day reference, as in the GTFS (beyond 24 h after midnight).
+    """
+    return replace(
+        static,
+        services_by_date={service_day: frozenset({"U_07_1"})},
+        scheduled={
+            KEY_B: [
+                ScheduledStop(trip_id(7), "U_07_1", departure, "Delta")
+                for departure in passages
+            ]
+        },
+    )
+
+
+def _utc(*args: int) -> float:
+    return datetime(*args, tzinfo=UTC).timestamp()
+
+
+def test_departures_ordered_across_spring_change(static: StaticData) -> None:
+    """At the spring change, departures are ordered by instant, not wall clock.
+
+    26:10 of 28 March 2026 is 02:10, a time skipped that night: the tram
+    leaves at 03:10 summer time (01:10 UTC), after a running tram announced
+    at 03:05 (01:05 UTC).
+    """
+    night = _night_static(static, date(2026, 3, 28), 26 * 3600 + 10 * 60)
+    payload = build_trip_updates(
+        {
+            "trip_id": trip_id(2),
+            "stops": [
+                ("A", datetime(2026, 3, 29, 1, 58, tzinfo=PARIS), 0, False),
+                ("B", datetime(2026, 3, 29, 3, 5, tzinfo=PARIS), 0, False),
+            ],
+        }
+    )
+    departures = _departures(night, payload, datetime(2026, 3, 29, 1, 50, tzinfo=PARIS))
+    assert [dep.time.timestamp() for dep in departures] == [
+        _utc(2026, 3, 29, 1, 5),
+        _utc(2026, 3, 29, 1, 10),
+    ]
+    # Given in summer time, as a clock shows it.
+    assert departures[1].time.utcoffset() == timedelta(hours=2)
+
+
+def test_departed_tram_left_out_across_autumn_change(static: StaticData) -> None:
+    """In the hour played twice in autumn, a tram gone an hour ago is left out.
+
+    26:50 of 24 October 2026 is the first 02:50 (00:50 UTC). At the second
+    02:40 (01:40 UTC), that tram is gone; the 27:10 one (03:10, 02:10 UTC)
+    is the next.
+    """
+    night = _night_static(
+        static, date(2026, 10, 24), 26 * 3600 + 50 * 60, 27 * 3600 + 10 * 60
+    )
+    now = datetime(2026, 10, 25, 2, 40, fold=1, tzinfo=PARIS)
+    departures = _departures(night, None, now)
+    assert [dep.time.timestamp() for dep in departures] == [_utc(2026, 10, 25, 2, 10)]
+
+
+def test_scheduled_departure_in_repeated_hour(static: StaticData) -> None:
+    """Before the autumn change, a departure in the repeated hour is ahead."""
+    night = _night_static(static, date(2026, 10, 24), 26 * 3600 + 50 * 60)
+    now = datetime(2026, 10, 25, 1, 55, tzinfo=PARIS)
+    departures = _departures(night, None, now)
+    assert [dep.time.timestamp() for dep in departures] == [_utc(2026, 10, 25, 0, 50)]
+
+
+@pytest.mark.parametrize(
+    ("time", "expected"),
+    [
+        (paris(8, 14, 30), paris(8, 14, 30)),
+        (paris(8, 14, 37), paris(8, 14, 30)),
+        (paris(8, 14, 44), paris(8, 14, 30)),
+        (paris(8, 14, 45), paris(8, 14, 45)),
+        (paris(8, 14, 59), paris(8, 14, 45)),
+    ],
+)
+def test_time_state_rounded(time: datetime, expected: datetime) -> None:
+    """Times are given by steps of 15 seconds, rounded down."""
+    departure = Departure(
+        time=time,
+        route_id="1",
+        headsign="Delta",
+        source=DepartureSource.REALTIME,
+        delay=None,
+        trip_id="t",
+    )
+    assert rounded_time(departure, paris(8, 0)) == expected
+    # The minutes keep the exact time.
+    assert minutes_until(departure, time - timedelta(minutes=2)) == 2
+
+
+def test_service_day_bounds(static: StaticData) -> None:
+    """The last tram after midnight belongs to the service day before."""
+    assert service_day_bounds(static, KEY_B, date(2026, 9, 23)) == (
+        paris(8, 3),
+        paris(0, 33, day=24),
+    )
+    assert service_day_bounds(static, KEY_B, date(2026, 9, 24)) is None
+
+
+@pytest.mark.parametrize(
+    ("now", "day"),
+    [
+        (paris(8, 12), date(2026, 9, 23)),
+        (paris(0, 10, day=24), date(2026, 9, 23)),
+        (paris(0, 33, day=24), date(2026, 9, 23)),
+        (paris(1, 0, day=24), date(2026, 9, 24)),
+    ],
+)
+def test_current_service_day(static: StaticData, now: datetime, day: date) -> None:
+    """The service day runs until its last tram, past midnight."""
+    assert current_service_day(static, KEY_B, now) == day
+
+
+def _cut_short_at_c() -> bytes:
+    """The 08:20 trip, cut short at Charlie: Delta is skipped."""
+    return build_trip_updates(
+        {
+            "trip_id": trip_id(2),
+            "stops": [
+                ("A", paris(8, 20), 0, False),
+                ("B", paris(8, 23), 0, False),
+                ("C", paris(8, 26), 0, False),
+                ("D", None, None, True),
+            ],
+        }
+    )
+
+
+def test_cut_short_trip_shows_last_stop(static: StaticData) -> None:
+    """A trip whose terminus is skipped shows the last stop it serves."""
+    departures = _departures(static, _cut_short_at_c(), paris(8, 21))
+    cut = next(dep for dep in departures if dep.trip_id == trip_id(2))
+    assert cut.headsign == "Charlie"
+    assert cut.cut_short
+    # The other trams keep going to Delta.
+    assert all(
+        dep.headsign == "Delta" and not dep.cut_short
+        for dep in departures
+        if dep.trip_id != trip_id(2)
+    )
+
+
+def test_cut_short_trip_does_not_leave_its_last_stop(static: StaticData) -> None:
+    """At the stop where it turns back, a cut short trip is not a departure."""
+    departures = _departures(static, _cut_short_at_c(), paris(8, 21), key=("C", "1", 0))
+    assert trip_id(2) not in {dep.trip_id for dep in departures}
+
+
+def test_trip_starting_late_keeps_its_terminus(static: StaticData) -> None:
+    """A trip that skips its first stops still goes to its usual terminus."""
+    payload = build_trip_updates(
+        {
+            "trip_id": trip_id(2),
+            "stops": [
+                ("A", None, None, True),
+                ("B", paris(8, 23), 0, False),
+                ("C", paris(8, 26), 0, False),
+                ("D", paris(8, 29), 0, False),
+            ],
+        }
+    )
+    departures = _departures(static, payload, paris(8, 21))
+    trip = next(dep for dep in departures if dep.trip_id == trip_id(2))
+    assert trip.headsign == "Delta"
+    assert not trip.cut_short
+
+
+def test_added_runs_shown_when_regular_trips_canceled(static: StaticData) -> None:
+    """When regular trips are canceled, the added runs are the trams running.
+
+    On 28 November 2026, line 2 was cut in two by a demonstration: TaM
+    canceled the regular trips and ran shuttles, flagged ADDED, which
+    M'Ticket showed.
+    """
+    shuttle = {
+        "trip_id": "U_14-2-T209-0-164800",
+        "added": True,
+        "stops": [
+            ("B", paris(8, 18), 0, False),
+            ("C", paris(8, 21), 0, False),
+        ],
+    }
+    canceled = {"trip_id": trip_id(2), "canceled": True}
+    departures = _departures(
+        static, build_trip_updates(shuttle, canceled), paris(8, 15)
+    )
+    trip_ids = [dep.trip_id for dep in departures]
+    assert "U_14-2-T209-0-164800" in trip_ids
+    assert trip_id(2) not in trip_ids
+
+
+def test_canceled_added_run_does_not_show_added_runs(static: StaticData) -> None:
+    """A canceled added run is not a canceled regular trip."""
+    shuttle = {
+        "trip_id": "U_14-2-T209-0-164800",
+        "added": True,
+        "stops": [("B", paris(8, 18), 0, False), ("C", paris(8, 21), 0, False)],
+    }
+    canceled_shuttle = {"trip_id": "U_14-2-T216-0-164110", "canceled": True}
+    departures = _departures(
+        static, build_trip_updates(shuttle, canceled_shuttle), paris(8, 15)
+    )
+    assert "U_14-2-T209-0-164800" not in {dep.trip_id for dep in departures}
+
+
+def test_canceled_trip_of_another_line_does_not_show_added_runs(
+    gtfs_zip: Path,
+) -> None:
+    """Canceled trips of another line leave the added runs of this one hidden."""
+    static = parse_static(gtfs_zip, {"B"}, {"10"})
+    assert static.trips["bus-1"].route_id == "10"
+    shuttle = {
+        "trip_id": "U_14-2-T209-0-164800",
+        "added": True,
+        "stops": [("B", paris(8, 18), 0, False), ("C", paris(8, 21), 0, False)],
+    }
+    snapshot = RealtimeSnapshot(
+        trips=parse_trip_updates(build_trip_updates(shuttle)).trips,
+        canceled={"bus-1"},
+    )
+    departures = compute_departures(static, snapshot, KEY_B, paris(8, 15))
+    assert "U_14-2-T209-0-164800" not in {dep.trip_id for dep in departures}
