@@ -544,3 +544,60 @@ def test_trip_starting_late_keeps_its_terminus(static: StaticData) -> None:
     trip = next(dep for dep in departures if dep.trip_id == trip_id(2))
     assert trip.headsign == "Delta"
     assert not trip.cut_short
+
+
+def test_added_runs_shown_when_regular_trips_canceled(static: StaticData) -> None:
+    """When regular trips are canceled, the added runs are the trams running.
+
+    On 28 November 2026, line 2 was cut in two by a demonstration: TaM
+    canceled the regular trips and ran shuttles, flagged ADDED, which
+    M'Ticket showed.
+    """
+    shuttle = {
+        "trip_id": "U_14-2-T209-0-164800",
+        "added": True,
+        "stops": [
+            ("B", paris(8, 18), 0, False),
+            ("C", paris(8, 21), 0, False),
+        ],
+    }
+    canceled = {"trip_id": trip_id(2), "canceled": True}
+    departures = _departures(
+        static, build_trip_updates(shuttle, canceled), paris(8, 15)
+    )
+    trip_ids = [dep.trip_id for dep in departures]
+    assert "U_14-2-T209-0-164800" in trip_ids
+    assert trip_id(2) not in trip_ids
+
+
+def test_canceled_added_run_does_not_show_added_runs(static: StaticData) -> None:
+    """A canceled added run is not a canceled regular trip."""
+    shuttle = {
+        "trip_id": "U_14-2-T209-0-164800",
+        "added": True,
+        "stops": [("B", paris(8, 18), 0, False), ("C", paris(8, 21), 0, False)],
+    }
+    canceled_shuttle = {"trip_id": "U_14-2-T216-0-164110", "canceled": True}
+    departures = _departures(
+        static, build_trip_updates(shuttle, canceled_shuttle), paris(8, 15)
+    )
+    assert "U_14-2-T209-0-164800" not in {dep.trip_id for dep in departures}
+
+
+def test_canceled_trip_of_another_line_does_not_show_added_runs(
+    gtfs_zip: Path,
+) -> None:
+    """Canceled trips of another line leave the added runs of this one hidden."""
+    static = parse_static(gtfs_zip, {"B"}, {"10"})
+    assert static.trips["bus-1"].route_id == "10"
+    shuttle = {
+        "trip_id": "U_14-2-T209-0-164800",
+        "added": True,
+        "stops": [("B", paris(8, 18), 0, False), ("C", paris(8, 21), 0, False)],
+    }
+    snapshot = RealtimeSnapshot(
+        trips=parse_trip_updates(build_trip_updates(shuttle)).trips,
+        canceled={"bus-1"},
+    )
+    departures = compute_departures(static, snapshot, KEY_B, paris(8, 15))
+    assert "U_14-2-T209-0-164800" not in {dep.trip_id for dep in departures}
